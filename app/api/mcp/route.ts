@@ -24,25 +24,15 @@ async function fetchXhs(url: string) {
   const html = await res.text()
   const match = html.match(/window\.__INITIAL_STATE__\s*=\s*({.+?})\s*<\/script>/)
   if (!match) throw new Error('无法解析页面数据')
-
   const jsonStr = match[1].replace(/\\u002F/g, '/')
   const state = JSON.parse(jsonStr)
-
   const noteData = state?.note?.noteDetailMap?.[state?.note?.firstNoteId]?.note || state?.noteData?.data?.noteData || state?.noteData?.normalNotePreloadData
   if (!noteData) throw new Error('未找到笔记数据')
-
   const images: string[] = (noteData.imageList || []).map((img: any) => {
     let imgUrl: string = img.urlDefault || img.url || img.infoList?.[0]?.url || ''
     if (imgUrl.startsWith('//')) imgUrl = 'https:' + imgUrl
     return imgUrl
   })
-
-  const comments: any[] = []
-  const commentSection = state?.note?.noteDetailMap?.[state?.note?.firstNoteId]?.comments || []
-  for (const c of commentSection.slice(0, 10)) {
-    comments.push({ user: c.userInfo?.nickname || '匿名', content: c.content || '' })
-  }
-
   return {
     title: noteData.title || '',
     author: noteData.user?.nickname || noteData.user?.nick || '',
@@ -52,7 +42,6 @@ async function fetchXhs(url: string) {
     likedCount: noteData.interactInfo?.likedCount || '0',
     commentCount: noteData.interactInfo?.commentCount || '0',
     collectedCount: noteData.interactInfo?.collectedCount || '0',
-    comments,
     url,
   }
 }
@@ -65,50 +54,94 @@ function jsonRpcError(id: any, code: number, message: string) {
   return { jsonrpc: '2.0', id, error: { code, message } }
 }
 
-export async function POST(req: NextRequest) {
-  try {
-    const body = await req.json()
-    const { method, id, params } = body
+function handleRpc(body: any) {
+  const { method, id, params } = body
 
-    if (method === 'initialize') {
-      return NextResponse.json(jsonRpcResponse(id, {
-        protocolVersion: '2024-11-05',
-        capabilities: { tools: {} },
-        serverInfo: { name: 'xhs-mcp', version: '1.0.0' }
-      }))
-    }
-
-    if (method === 'notifications/initialized') {
-      return NextResponse.json(jsonRpcResponse(id, {}))
-    }
-
-    if (method === 'tools/list') {
-      return NextResponse.json(jsonRpcResponse(id, { tools: TOOLS }))
-    }
-
-    if (method === 'tools/call') {
-      const toolName = params?.name
-      const args = params?.arguments || {}
-
-      if (toolName === 'fetch_xiaohongshu') {
-        try {
-          const note = await fetchXhs(args.url)
-          const text = `📕 小红书笔记\n\n标题：${note.title}\n作者：@${note.author}\n\n正文：\n${note.desc}\n\n互动数据：❤️ ${note.likedCount} 💬 ${note.commentCount} ⭐ ${note.collectedCount}\n\n图片数量：${note.imageCount} 张\n图片链接：\n${note.images.map((u: string, i: number) => `${i + 1}. ${u}`).join('\n')}${note.comments.length > 0 ? '\n\n评论区：\n' + note.comments.map((c: any) => `${c.user}：${c.content}`).join('\n') : ''}\n\n原文链接：${note.url}`
-          return NextResponse.json(jsonRpcResponse(id, { content: [{ type: 'text', text }] }))
-        } catch (e: any) {
-          return NextResponse.json(jsonRpcResponse(id, { content: [{ type: 'text', text: '抓取失败：' + e.message }], isError: true }))
-        }
-      }
-
-      return NextResponse.json(jsonRpcError(id, -32601, `未知工具: ${toolName}`))
-    }
-
-    return NextResponse.json(jsonRpcError(id, -32601, `未知方法: ${method}`))
-  } catch (e: any) {
-    return NextResponse.json(jsonRpcError(null, -32700, e.message), { status: 400 })
+  if (method === 'initialize') {
+    return jsonRpcResponse(id, {
+      protocolVersion: '2024-11-05',
+      capabilities: { tools: {} },
+      serverInfo: { name: 'xhs-mcp', version: '1.0.0' }
+    })
   }
+
+  if (method === 'notifications/initialized') {
+    return jsonRpcResponse(id, {})
+  }
+
+  if (method === 'tools/list') {
+    return jsonRpcResponse(id, { tools: TOOLS })
+  }
+
+  return null
+}
+
+async function handleToolCall(body: any) {
+  const { id, params } = body
+  const toolName = params?.name
+  const args = params?.arguments || {}
+
+  if (toolName === 'fetch_xiaohongshu') {
+    try {
+      const note = await fetchXhs(args.url)
+      const text = [
+        '📕 小红书笔记',
+        '',
+        '标题：' + note.title,
+        '作者：@' + note.author,
+        '',
+        '正文：',
+        note.desc,
+        '',
+        '互动数据：❤️ ' + note.likedCount + ' 💬 ' + note.commentCount + ' ⭐ ' + note.collectedCount,
+        '',
+        '图片数量：' + note.imageCount + ' 张',
+        '图片链接：',
+        ...note.images.map((u: string, i: number) => (i + 1) + '. ' + u),
+        '',
+        '原文链接：' + note.url
+      ].join('\n')
+      return jsonRpcResponse(id, { content: [{ type: 'text', text }] })
+    } catch (e: any) {
+      return jsonRpcResponse(id, { content: [{ type: 'text', text: '抓取失败：' + e.message }], isError: true })
+    }
+  }
+
+  return jsonRpcError(id, -32601, '未知工具: ' + toolName)
 }
 
 export async function GET() {
-  return NextResponse.json({ name: 'xhs-mcp', version: '1.0.0', status: 'ok' })
+  const encoder = new TextEncoder()
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode('event: endpoint\ndata: /api/mcp\n\n'))
+    }
+  })
+  return new Response(stream, {
+    headers: {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      'Connection': 'keep-alive',
+    },
+  })
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const body = await req.json()
+
+    if (body.method === 'tools/call') {
+      const result = await handleToolCall(body)
+      return NextResponse.json(result)
+    }
+
+    const result = handleRpc(body)
+    if (result) {
+      return NextResponse.json(result)
+    }
+
+    return NextResponse.json(jsonRpcError(body.id, -32601, '未知方法: ' + body.method))
+  } catch (e: any) {
+    return NextResponse.json(jsonRpcError(null, -32700, e.message), { status: 400 })
+  }
 }
